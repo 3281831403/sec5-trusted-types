@@ -21,6 +21,7 @@ _ATTR_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 _TAG_START_RE = re.compile(r"([A-Za-z][A-Za-z0-9-]*)")
 _ATTR_START_RE = re.compile(r"[A-Za-z][A-Za-z0-9-]*")
 _ABS_URL_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*):")
+_WHITESPACE = frozenset(" \t\r\n\v\f")
 
 _VOID_TAGS = frozenset(
     {
@@ -101,7 +102,7 @@ _RULE_KEYS = {
 def parse_policy(name, rules=None):
     """Return the canonical form of one policy."""
     if not isinstance(name, str) or not _POLICY_NAME_RE.match(name):
-        raise ValueError(CODE_INVALID_POLICY + ": " + str(name))
+        raise ValueError(CODE_INVALID_POLICY)
     if rules is None:
         rules = {}
     if not isinstance(rules, Mapping):
@@ -201,60 +202,70 @@ def _normalize_tags(value):
 
 
 def create_policy(name, rules, registry):
-    """Parse a policy and register it under its name."""
+    """Parse a policy and register it under its name.
+
+    A name may only be registered once per registry.  Duplicate registration
+    raises a fixed error code and leaves the registry untouched.
+    """
     policy = parse_policy(name, rules)
     if not isinstance(registry, dict):
         raise ValueError(CODE_INVALID_POLICY)
-    registry[name] = policy
+    if policy["name"] in registry:
+        raise ValueError(CODE_DUPLICATE_POLICY)
+    registry[policy["name"]] = policy
     return policy
 
 
-_PERMISSIVE_DEFAULT = {
-    "name": "default",
-    "rules": {
-        "script": {"allow_raw": True, "charset": None, "rewrite": None},
-        "url": {
-            "allow_raw": True,
-            "schemes": ("http", "https", "javascript", "data"),
-            "allow_relative": True,
-            "rewrite": None,
+def _strict_default_policy():
+    """The default policy: deny raw scripts, http(s) URLs only, no markup."""
+    return {
+        "name": "default",
+        "rules": {
+            "script": _default_script(),
+            "url": _default_url(),
+            "html": _default_html(),
         },
-        "html": {
-            "allow_raw": True,
-            "tags": (("b", ()), ("i", ()), ("script", ())),
-            "rewrite": None,
-        },
-    },
-}
+    }
 
 
 def _resolve_policy(policy):
     if policy is None:
-        return _PERMISSIVE_DEFAULT
+        return _strict_default_policy()
     if isinstance(policy, Mapping):
         return parse_policy(policy.get("name", "default"), policy.get("rules", {}))
     raise ValueError(CODE_INVALID_POLICY)
 
 
 def _charset_ok(value, charset):
+    # No declared charset means no character restriction; otherwise every
+    # single character, not just alphanumerics, must be in the charset.
     if charset is None:
         return True
-    allowed = set(charset)
-    return all(char in allowed for char in value if char.isalnum())
+    allowed = frozenset(charset)
+    return all(char in allowed for char in value)
+
+
+def _has_whitespace_or_control(value):
+    for char in value:
+        code = ord(char)
+        if char in _WHITESPACE or char.isspace() or code < 0x20 or code == 0x7F:
+            return True
+    return False
 
 
 def _url_ok(value, rule):
     if not value:
         return False
-    for char in value:
-        if ord(char) <= 0x20 or ord(char) == 0x7F:
-            return False
+    if _has_whitespace_or_control(value):
+        return False
     if value.startswith("//"):
         return False
-    lowered = value.lower()
-    if lowered.startswith("javascript:") or lowered.startswith("vbscript:"):
-        return False
-    return True
+    match = _ABS_URL_RE.match(value)
+    if match is not None:
+        # Scheme comparison is case insensitive.
+        return match.group(1).lower() in rule["schemes"]
+    # No scheme: it is a relative address, allowed only when the rule says so.
+    return bool(rule["allow_relative"])
 
 
 def _tags_lookup(tags):
@@ -280,31 +291,28 @@ def _parse_attrs(text):
         index = match.end()
         while index < size and text[index] in " \t\r\n":
             index += 1
-        value = ""
-        if index < size and text[index] == "=":
+        # Every attribute must be of the form name="value"; bare attributes
+        # and unquoted values are rejected.
+        if index >= size or text[index] != "=":
+            raise ValueError(CODE_SANITIZE_FAILED)
+        index += 1
+        while index < size and text[index] in " \t\r\n":
             index += 1
-            while index < size and text[index] in " \t\r\n":
-                index += 1
-            if index >= size:
+        if index >= size or text[index] not in "\"'":
+            raise ValueError(CODE_SANITIZE_FAILED)
+        quote = text[index]
+        close = text.find(quote, index + 1)
+        if close < 0:
+            raise ValueError(CODE_SANITIZE_FAILED)
+        attr_value = text[index + 1:close]
+        index = close + 1
+        for char in attr_value:
+            code = ord(char)
+            if char in "<>" or code < 0x20 or code == 0x7F:
                 raise ValueError(CODE_SANITIZE_FAILED)
-            quote = text[index]
-            if quote in "\"'":
-                close = text.find(quote, index + 1)
-                if close < 0:
-                    raise ValueError(CODE_SANITIZE_FAILED)
-                value = text[index + 1:close]
-                index = close + 1
-            else:
-                start = index
-                while index < size and text[index] not in " \t\r\n":
-                    index += 1
-                value = text[start:index]
         if name in attrs:
             raise ValueError(CODE_SANITIZE_FAILED)
-        for char in value:
-            if ord(char) < 0x20 or char in "\"<>":
-                raise ValueError(CODE_SANITIZE_FAILED)
-        attrs[name] = value
+        attrs[name] = attr_value
     return attrs
 
 
@@ -321,7 +329,10 @@ def _parse_html(value, tags):
                 stop = size
             text = value[index:stop]
             for char in text:
-                if ord(char) < 0x20:
+                code = ord(char)
+                # Tab, LF and CR are ordinary text whitespace; every other
+                # control character (including DEL) is rejected.
+                if (code < 0x20 and char not in "\t\n\r") or code == 0x7F:
                     raise ValueError(CODE_SANITIZE_FAILED)
             output.append(text)
             index = stop
@@ -339,10 +350,10 @@ def _parse_html(value, tags):
         if not closing and body.endswith("/"):
             self_closing = True
             body = body[:-1]
-        match = _TAG_START_RE.match(body.lstrip())
+        consumed = body.lstrip()
+        match = _TAG_START_RE.match(consumed)
         if match is None:
             raise ValueError(CODE_SANITIZE_FAILED)
-        consumed = body.lstrip()
         name = match.group(1).lower()
         rest = consumed[match.end():]
         if name not in lookup:
@@ -373,33 +384,29 @@ def _parse_html(value, tags):
 
 
 def _html_ok(value, rule):
-    lookup = _tags_lookup(tuple(rule["tags"]))
-    if "<" not in value:
-        return True
-    match = re.match(r"<\s*([A-Za-z][A-Za-z0-9-]*)", value)
-    if match is None:
+    try:
+        _parse_html(value, tuple(rule["tags"]))
+    except ValueError:
         return False
-    return match.group(1).lower() in lookup
+    return True
 
 
 def check_sink(sink, value, policy=None):
     """Return whether a value may be written to one sink category."""
-    if not isinstance(sink, str):
+    # Sink names must match one of the three categories verbatim.
+    if not isinstance(sink, str) or sink not in SINKS:
         raise ValueError(CODE_INVALID_SINK)
-    if "script" in sink:
-        category = "script"
-    elif "url" in sink:
-        category = "url"
-    elif "html" in sink:
-        category = "html"
-    else:
-        raise ValueError(CODE_INVALID_SINK + ": " + sink)
+    category = sink
     resolved = _resolve_policy(policy)
+    # A trusted value passes only at the sink whose category it was minted for.
     if isinstance(value, Trusted):
         return value.kind == category
     if not isinstance(value, str):
         return False
     rule = resolved["rules"][category]
+    # Raw strings are writable only when the rule explicitly allows them.
+    if not rule["allow_raw"]:
+        return False
     if category == "script":
         return _charset_ok(value, rule["charset"])
     if category == "url":
@@ -413,42 +420,47 @@ def sanitize(value, policy=None):
     rule = resolved["rules"]["html"]
     if isinstance(value, Trusted):
         if value.kind != "html":
-            raise ValueError(CODE_SANITIZE_FAILED + ": " + repr(value))
+            raise ValueError(CODE_SANITIZE_FAILED)
         return Trusted("html", value.value)
     if not isinstance(value, str):
-        raise ValueError(CODE_SANITIZE_FAILED + ": " + repr(value))
+        raise ValueError(CODE_SANITIZE_FAILED)
     candidate = value
     rewrite = rule.get("rewrite")
     if rewrite is not None:
-        candidate = rewrite(value)
+        try:
+            candidate = rewrite(value)
+        except Exception:
+            raise ValueError(CODE_SANITIZE_FAILED) from None
         if not isinstance(candidate, str):
-            raise ValueError(CODE_SANITIZE_FAILED + ": " + repr(candidate))
-        return Trusted("html", candidate)
+            raise ValueError(CODE_SANITIZE_FAILED)
+    # Rewrite output is never trusted blindly: the full markup validation is
+    # re-run on the rewritten candidate with the same rule.
     try:
         canonical = _parse_html(candidate, tuple(rule["tags"]))
     except ValueError:
-        raise ValueError(CODE_SANITIZE_FAILED + ": " + repr(value))
+        raise ValueError(CODE_SANITIZE_FAILED) from None
     return Trusted("html", canonical)
 
 
 def batch_check(items):
-    """Check independent items and return one boolean per item."""
+    """Check independent items and return one boolean per item.
+
+    Each item resolves its own policy from scratch; no policy is cached across
+    items, so two same-named policies with different rules never contaminate
+    each other and results match one-by-one calls exactly.
+    """
     results = []
-    cache = {}
     for item in items or ():
         try:
             if not isinstance(item, Mapping):
                 results.append(False)
                 continue
-            policy = item.get("policy")
-            name = policy.get("name") if isinstance(policy, Mapping) else None
-            if name is not None:
-                if name in cache:
-                    policy = cache[name]
-                else:
-                    cache[name] = policy
             results.append(
-                bool(check_sink(item.get("sink"), item.get("value"), policy))
+                bool(
+                    check_sink(
+                        item.get("sink"), item.get("value"), item.get("policy")
+                    )
+                )
             )
         except Exception:  # noqa: BLE001 - per item isolation
             results.append(False)
